@@ -1,7 +1,6 @@
 import type { Metadata } from 'next';
 import { Newsreader, Manrope, JetBrains_Mono } from 'next/font/google';
 import { ClerkProvider } from '@clerk/nextjs';
-import { Cursor } from '@/components/cursor';
 import './globals.css';
 
 const newsreader = Newsreader({
@@ -39,10 +38,7 @@ export default function RootLayout({
       lang="en"
       className={`${newsreader.variable} ${manrope.variable} ${jetbrains.variable}`}
     >
-      <body>
-        <Cursor />
-        {children}
-      </body>
+      <body>{children}</body>
     </html>
   );
 

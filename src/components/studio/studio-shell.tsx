@@ -45,6 +45,7 @@ export function StudioShell({ boardId, boardName, role, columns, cards, boards }
   );
   const [showNew, setShowNew] = useState(false);
   const [newTaskColumnId, setNewTaskColumnId] = useState<string | null>(null);
+  const [chatOpen, setChatOpen] = useState(false);
 
   const cardsByColumn = useMemo(() => {
     const map = new Map<string, Card[]>();
@@ -182,7 +183,11 @@ export function StudioShell({ boardId, boardName, role, columns, cards, boards }
         gridTemplateAreas: '"topbar topbar topbar" "sidebar main rail"',
       }}
     >
-      <TopBar boardName={boardName} onOpenNew={() => openNew()} />
+      <TopBar
+        boardName={boardName}
+        onOpenNew={() => openNew()}
+        onOpenChat={() => setChatOpen(true)}
+      />
       <Sidebar currentBoardId={boardId} boards={boards} />
 
       <main
@@ -231,7 +236,12 @@ export function StudioShell({ boardId, boardName, role, columns, cards, boards }
 
       <Toasts toasts={toasts} />
       <BackToMarketing />
-      <ChatWidget boardId={boardId} selectedCardId={selectedId} />
+      <ChatWidget
+        boardId={boardId}
+        selectedCardId={selectedId}
+        open={chatOpen}
+        onOpenChange={setChatOpen}
+      />
     </div>
   );
 }

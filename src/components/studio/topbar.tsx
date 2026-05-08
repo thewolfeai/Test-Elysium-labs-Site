@@ -2,9 +2,13 @@
 
 import Link from 'next/link';
 
-type Props = { boardName: string; onOpenNew: () => void };
+type Props = {
+  boardName: string;
+  onOpenNew: () => void;
+  onOpenChat: () => void;
+};
 
-export function TopBar({ boardName, onOpenNew }: Props) {
+export function TopBar({ boardName, onOpenChat }: Props) {
   return (
     <header
       className="flex items-center gap-3.5 px-4 relative z-10"
@@ -91,7 +95,7 @@ export function TopBar({ boardName, onOpenNew }: Props) {
       <div className="flex items-center gap-1.5">
         <button
           type="button"
-          onClick={onOpenNew}
+          onClick={onOpenChat}
           className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-[12px] font-semibold text-[#0a0c0f]"
           style={{
             background: 'linear-gradient(180deg, #f5d4a0, #c08a4d)',

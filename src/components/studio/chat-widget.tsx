@@ -7,14 +7,18 @@ import { useEffect, useRef, useState } from 'react';
 type Props = {
   boardId?: string;
   selectedCardId?: string | null;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
 };
 
-// Floating bronze "Ask Studio" bubble → glassmorphic chat modal.
+// Glassmorphic chat modal + floating bronze launcher. Open state is owned by
+// the parent (StudioShell) so the topbar "Ask Studio" button and the bottom-
+// right launcher both control the same modal.
+//
 // Streams from /api/chat. Server pulls live board state into the system prompt
 // so the assistant can answer about current cards/columns/activity.
 
-export function ChatWidget({ boardId, selectedCardId }: Props) {
-  const [open, setOpen] = useState(false);
+export function ChatWidget({ boardId, selectedCardId, open, onOpenChange }: Props) {
   const [input, setInput] = useState('');
   const messagesRef = useRef<HTMLDivElement | null>(null);
 
@@ -36,11 +40,11 @@ export function ChatWidget({ boardId, selectedCardId }: Props) {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && open) setOpen(false);
+      if (e.key === 'Escape' && open) onOpenChange(false);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open]);
+  }, [open, onOpenChange]);
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -56,7 +60,7 @@ export function ChatWidget({ boardId, selectedCardId }: Props) {
       {!open && (
         <button
           type="button"
-          onClick={() => setOpen(true)}
+          onClick={() => onOpenChange(true)}
           className="fixed bottom-5 right-5 z-[1500] inline-flex items-center gap-2.5 px-4 py-3 rounded-full text-[13px] font-semibold text-[#0a0c0f] hover:-translate-y-0.5 transition-transform"
           style={{
             background: 'linear-gradient(180deg, #f5d4a0, #c08a4d)',
@@ -111,7 +115,7 @@ export function ChatWidget({ boardId, selectedCardId }: Props) {
             </div>
             <button
               type="button"
-              onClick={() => setOpen(false)}
+              onClick={() => onOpenChange(false)}
               className="w-7 h-7 rounded-md flex items-center justify-center text-[var(--silver-2)] hover:text-[var(--paper-1)] hover:bg-white/[0.06]"
             >
               <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.5">
