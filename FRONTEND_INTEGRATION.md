@@ -1,485 +1,210 @@
 # Frontend Integration Guide — Elysium Labs
 
-**For:** Whoever is designing/building the frontend (Claude design canvas, design partner, or another agent).
-**Status:** Backend MVP complete and deployed. Frontend pending.
-**Companion doc:** [`EXECUTIVE_SUMMARY.md`](./EXECUTIVE_SUMMARY.md) — full project thesis and brand intent.
+**For:** Whoever is designing/building the frontend (design partner, agent, or contributor).
+**Status:** Backend foundation rebuilt against the v1 DoD spec. Schema, server actions, error contract, and auth model are stable.
+**Companion doc:** [`EXECUTIVE_SUMMARY.md`](./EXECUTIVE_SUMMARY.md) — full project thesis.
 **Last updated:** 2026-05-08
 
 ---
 
-## 1. Project context (read first)
+## 1. Project context
 
 **Elysium Labs** is an AI venture studio. This repository delivers two products under one auth boundary:
 
 | Product | Audience | Status |
 |---|---|---|
-| **Public marketing site** (`/`, `/about`, `/ventures`, etc.) | LPs, prospective operators, press | Backend deferred to v0.5+ — not in MVP. Frontend can be built greenfield when ready. |
-| **Studio OS** (`/app/*`) | Internal Elysium Labs team | **Backend complete and live.** Needs frontend (kanban UI). |
+| **Public marketing site** (`/`, `/about`, `/ventures`, etc.) | LPs, operators, press | Frontend not yet built. CMS (Payload) and content schemas land in their own phase. |
+| **Studio OS** (`/app/*`) | Studio team + venture observers | Backend ready. Needs kanban UI. |
 
-**Your immediate target:** the Studio OS at `/app`. Drag-and-droppable kanban with three columns (`todo`, `doing`, `done`).
-
----
-
-## 2. Live URLs and repo
-
-| | |
-|---|---|
-| **Production** | https://test-elysium-labs-site.vercel.app |
-| **GitHub** | https://github.com/thewolfeai/Test-Elysium-labs-Site |
-| **Vercel project** | `drake-wolfes-projects/test-elysium-labs-site` |
-| **Database** | Neon Postgres (free tier, `iad1` region), seeded with 1 board + 6 cards |
-| **Auth** | Clerk (test instance, free plan) |
-
-The backend is a full-stack Next.js 16 app — there is no separate API server. The "frontend" you're building is just React Server/Client Components inside this same repo, calling the Server Actions defined below.
+**Immediate target:** the Studio OS at `/app/*`.
 
 ---
 
-## 3. What's already built (backend)
+## 2. Tenancy model — read this before anything else
 
-### 3.1 Stack
+Studio OS is **organization-scoped**, not user-scoped. The model:
 
-- **Next.js 16.2.6** (App Router, Server Actions, Turbopack)
-- **React 19.2** + **TypeScript** (strict)
-- **Tailwind CSS v4** (default theme — you can configure it however you want)
-- **Drizzle ORM** + **Neon Postgres** (HTTP driver, edge-safe)
-- **Clerk** (auth, hosted sign-in/sign-up pages)
-- **pnpm** package manager
-- Deployed on **Vercel** (Fluid Compute by default)
+- Every Studio OS user belongs to a **Clerk Organization** (the studio).
+- Every board belongs to one organization (`boards.org_id`).
+- Within an organization, access to a board is governed by **`board_members`**: per-board role of `admin` / `member` / `observer`.
+- A user with no active organization cannot use Studio OS — server actions return `{ ok: false, code: 'no_organization' }`.
 
-### 3.2 Database tables (don't modify schema; just consume)
+**Frontend implications:**
+- `/app` must check for active org first. If none, route to org create/select.
+- Use Clerk's `<OrganizationSwitcher />` somewhere prominent.
+- Read-only UI (no edit affordances, no DnD targets) when current user's `role === 'observer'` for a given board. Server enforces too — UI is a courtesy.
 
+> **Action required from Drake:** Enable Organizations in Clerk Dashboard before this ships. Until enabled, `auth().orgId` is always null and Studio OS is unreachable.
+
+---
+
+## 3. Server action contract — every action returns a `Result<T>`
+
+Every server action returns a discriminated union:
+
+```ts
+type Result<T> =
+  | { ok: true; data: T }
+  | { ok: false; code: ErrorCode; message: string; fields?: Record<string, string> };
+
+type ErrorCode =
+  | 'unauthorized'      // not signed in            → /sign-in
+  | 'no_organization'   // signed in, no active org → /app/select-org
+  | 'forbidden'         // wrong role               → toast or read-only UI
+  | 'not_found'         // also masks 403           → /app fallback
+  | 'validation'        // bad input; fields filled → inline form errors
+  | 'conflict'          // optimistic concurrency   → refetch + retry
+  | 'internal';         // unexpected               → generic toast
 ```
-boards
-  id              uuid (pk, default gen_random_uuid())
-  name            text not null
-  owner_clerk_id  text not null    ← Clerk user ID; no separate users table
-  created_at      timestamptz not null default now()
-  updated_at      timestamptz not null default now()
 
-cards
-  id          uuid (pk)
-  board_id    uuid not null fk → boards(id) ON DELETE CASCADE
-  column      text not null    ← CHECK constraint: only 'todo' | 'doing' | 'done'
-  position    real not null    ← float, fractional indexing
-  title       text not null
-  created_at  timestamptz not null default now()
-  updated_at  timestamptz not null default now()
-  index on (board_id, column, position)
-```
+**Never** rely on `try/catch` for action errors. Actions only throw on unrecoverable platform failure. Pattern-match on `result.ok` and `result.code`.
 
-Seeded data already in production: 1 board ("Studio OS — Default") with 6 cards split 2/2/2 across the three columns.
-
-### 3.3 Routes already implemented
-
-| Route | What's there | Your job |
-|---|---|---|
-| `/` | Plain placeholder (`<h1>Elysium Labs — backend ready</h1>`) | Replace with marketing site (or leave for now — Studio OS is the priority) |
-| `/sign-in` | Clerk's hosted `<SignIn />` component | Style if desired (Clerk has theming props), or replace with custom Clerk components |
-| `/sign-up` | Clerk's hosted `<SignUp />` component | Same as above |
-| `/app` | Plain placeholder rendering `userId` + a JSON dump of the user's boards | **Replace with the kanban UI** |
-
-### 3.4 Auth model (Clerk)
-
-- `<ClerkProvider>` is wrapped around the entire app in [`src/app/layout.tsx`](./src/app/layout.tsx). You don't need to add it.
-- The middleware at [`src/proxy.ts`](./src/proxy.ts) protects `/app/*` — unauthenticated visitors are auto-redirected to `/sign-in`.
-- After sign-in, users are redirected to `/app` (controlled by env var `NEXT_PUBLIC_CLERK_AFTER_SIGN_IN_URL=/app`).
-
-**Reading user state in Client Components:**
-```tsx
+```ts
 'use client';
-import { useUser, UserButton, SignedIn, SignedOut } from '@clerk/nextjs';
-
-export function Header() {
-  const { user } = useUser();
-  return (
-    <header>
-      <SignedIn>
-        <span>Hello, {user?.firstName}</span>
-        <UserButton />
-      </SignedIn>
-      <SignedOut>
-        <a href="/sign-in">Sign in</a>
-      </SignedOut>
-    </header>
-  );
-}
-```
-
-**Reading user state in Server Components:**
-```tsx
-import { auth, currentUser } from '@clerk/nextjs/server';
-
-export default async function Page() {
-  const { userId } = await auth();        // just the ID, fastest
-  const user = await currentUser();        // full user object (name, email, etc.)
-  return <div>Hi {user?.firstName}</div>;
-}
-```
-
----
-
-## 4. The integration contract — Server Actions
-
-This is **the API surface you'll consume.** All actions are typed, server-side, and handle auth + DB. You import them from your components and call them like any async function. They run on the server (Next.js handles the RPC).
-
-### 4.1 Boards
-
-Import path: `@/lib/actions/boards`
-
-```ts
-import { listBoards, getBoard, createBoard } from '@/lib/actions/boards';
-```
-
-**Signatures:**
-
-```ts
-// Returns boards owned by the currently signed-in user.
-// Throws 'Unauthorized' if not signed in.
-listBoards(): Promise<Board[]>
-
-// Returns a board + its cards if owned by current user, else null.
-getBoard(boardId: string): Promise<{ board: Board; cards: Card[] } | null>
-
-// Creates a new board owned by the current user.
-// Auto-revalidates /app.
-createBoard(name: string): Promise<Board>
-```
-
-### 4.2 Cards
-
-Import path: `@/lib/actions/cards`
-
-```ts
-import {
-  createCard,
-  moveCard,
-  updateCardTitle,
-  deleteCard,
-} from '@/lib/actions/cards';
-```
-
-**Signatures:**
-
-```ts
-// Creates a card. Position auto-computed (max position in column + 1024, or 1024 if empty).
-createCard(input: {
-  board_id: string;
-  column: 'todo' | 'doing' | 'done';
-  title: string;
-}): Promise<Card>
-
-// THE critical one for drag-drop. Updates column AND position atomically.
-moveCard(input: {
-  card_id: string;
-  column: 'todo' | 'doing' | 'done';
-  position: number;
-}): Promise<Card>
-
-// Rename a card.
-updateCardTitle(input: {
-  card_id: string;
-  title: string;
-}): Promise<Card>
-
-// Hard delete.
-deleteCard(card_id: string): Promise<{ deleted: true }>
-```
-
-### 4.3 TypeScript types
-
-Import from `@/db/schema`:
-
-```ts
-import type { Board, NewBoard, Card, NewCard } from '@/db/schema';
-
-// Board
-{
-  id: string;
-  name: string;
-  owner_clerk_id: string;
-  created_at: Date;
-  updated_at: Date;
-}
-
-// Card
-{
-  id: string;
-  board_id: string;
-  column: string;          // narrow to 'todo' | 'doing' | 'done' in your UI
-  position: number;
-  title: string;
-  created_at: Date;
-  updated_at: Date;
-}
-```
-
-The `column` field in `Card` is typed as `string` (because Drizzle infers from the text column). Cast or narrow it to the union type in your UI:
-
-```ts
-type ColumnId = 'todo' | 'doing' | 'done';
-const column = card.column as ColumnId;
-```
-
-### 4.4 Auth errors
-
-All actions throw `Error('Unauthorized')` if:
-- The user isn't signed in, OR
-- The card/board doesn't belong to them
-
-Wrap calls in try/catch in Client Components and route to `/sign-in` on `Unauthorized`. The middleware already prevents most of these from reaching the action, but defense-in-depth.
-
----
-
-## 5. Recommended frontend implementation pattern
-
-### 5.1 Studio OS page structure (proposed)
-
-```
-src/app/app/
-  page.tsx                 ← server component: fetch boards, render board picker or first board
-  layout.tsx               ← (optional) shared shell for /app/* with header + nav
-  boards/
-    [boardId]/
-      page.tsx             ← server component: fetch board + cards, render kanban
-```
-
-### 5.2 Drag-and-drop with dnd-kit (recommended)
-
-Install:
-```bash
-pnpm add @dnd-kit/core @dnd-kit/sortable @dnd-kit/utilities
-```
-
-Pattern — a Client Component that wraps the kanban and calls `moveCard` on drop:
-
-```tsx
-'use client';
-import { DndContext, type DragEndEvent } from '@dnd-kit/core';
-import { useTransition, useOptimistic } from 'react';
-import { moveCard } from '@/lib/actions/cards';
-import type { Card } from '@/db/schema';
-
-type ColumnId = 'todo' | 'doing' | 'done';
-
-export function Kanban({ initialCards }: { initialCards: Card[] }) {
-  const [, startTransition] = useTransition();
-
-  // Optimistic state — UI updates before the server confirms
-  const [optimisticCards, setOptimisticCards] = useOptimistic(initialCards);
-
-  function handleDragEnd(event: DragEndEvent) {
-    const { active, over } = event;
-    if (!over) return;
-
-    const cardId = active.id as string;
-    const newColumn = over.data.current?.column as ColumnId;
-    const newPosition = computePosition(optimisticCards, newColumn, over);
-
-    // 1. Optimistic UI update (instant)
-    setOptimisticCards((cards) =>
-      cards.map((c) =>
-        c.id === cardId ? { ...c, column: newColumn, position: newPosition } : c
-      )
-    );
-
-    // 2. Persist server-side (background)
-    startTransition(async () => {
-      await moveCard({ card_id: cardId, column: newColumn, position: newPosition });
-    });
-  }
-
-  return <DndContext onDragEnd={handleDragEnd}>{/* columns + cards */}</DndContext>;
-}
-
-// Helper: pick a position between siblings using fractional indexing
-function computePosition(cards: Card[], column: ColumnId, over: any): number {
-  const colCards = cards
-    .filter((c) => c.column === column)
-    .sort((a, b) => a.position - b.position);
-  // ... compute midpoint between targets, default to last + 1024 ...
-  return colCards.length > 0 ? colCards[colCards.length - 1].position + 1024 : 1024;
-}
-```
-
-**Fractional indexing** is the trick: `position` is a float, so when reordering between two cards with positions `1024` and `2048`, you set the moved card to `1536`. No need to renumber siblings. The spacing (1024) is intentional — gives 10+ levels of subdivision before precision becomes a concern.
-
-### 5.3 Server Component fetches data, Client Component handles interactivity
-
-```tsx
-// src/app/app/page.tsx — Server Component
-import { listBoards } from '@/lib/actions/boards';
-import { getBoard } from '@/lib/actions/boards';
-import { Kanban } from './_components/kanban';
-
-export default async function StudioOSPage() {
-  const userBoards = await listBoards();
-  const first = userBoards[0];
-  if (!first) return <CreateFirstBoardPrompt />;
-
-  const data = await getBoard(first.id);
-  if (!data) return null;
-
-  return <Kanban initialCards={data.cards} />;
-}
-```
-
-### 5.4 Form actions (create card, rename card)
-
-For mutations triggered by forms or buttons, two patterns work:
-
-**Pattern A — `<form action={...}>` (progressive enhancement, no JS needed):**
-```tsx
-async function handleCreateCard(formData: FormData) {
-  'use server';
-  await createCard({
-    board_id: formData.get('board_id') as string,
-    column: formData.get('column') as 'todo' | 'doing' | 'done',
-    title: formData.get('title') as string,
-  });
-}
-
-<form action={handleCreateCard}>
-  <input name="title" required />
-  <input type="hidden" name="board_id" value={boardId} />
-  <input type="hidden" name="column" value="todo" />
-  <button>Add card</button>
-</form>
-```
-
-**Pattern B — Client Component with `useTransition`:**
-```tsx
-'use client';
-import { useTransition } from 'react';
 import { createCard } from '@/lib/actions/cards';
 
-export function AddCardButton({ boardId, column }: { ... }) {
-  const [pending, start] = useTransition();
-  return (
-    <button
-      disabled={pending}
-      onClick={() => start(() => createCard({ board_id: boardId, column, title: 'New card' }))}
-    >
-      + Add
-    </button>
-  );
+const r = await createCard({ board_id, column_id, title });
+if (!r.ok) {
+  if (r.code === 'validation') setFieldErrors(r.fields ?? {});
+  else if (r.code === 'forbidden') toast('Read-only access');
+  else if (r.code === 'no_organization') router.replace('/app/select-org');
+  else toast(r.message);
+  return;
 }
+// r.data is the new Card
 ```
 
 ---
 
-## 6. What you can install (frontend deps)
+## 4. Data model (canonical)
 
-The backend committed to nothing on the frontend side beyond Tailwind v4 (which `create-next-app` ships by default). You have full latitude. The executive summary recommends:
-
-- **shadcn/ui** — primitives (`pnpm dlx shadcn@latest init`)
-- **dnd-kit** — drag-and-drop (recommended above)
-- **Motion** (Framer Motion successor) — animations
-- **GSAP + ScrollTrigger** — surgical use for hero/scroll sequences
-- **Lenis** — smooth scroll
-- **React Three Fiber + Drei** — only if you want a WebGL accent in the marketing hero (lazy-load to protect LCP)
-
-These are *recommendations*, not requirements. Pick what serves the design.
-
----
-
-## 7. What you SHOULD NOT modify
-
-These directories are owned by the backend layer. Treat them as read-only:
-
-| Path | Why |
-|---|---|
-| `src/db/**` | Schema, migrations, types — changing breaks the data layer |
-| `src/lib/actions/**` | Server Actions — your contract; modifying changes behavior the database expects |
-| `src/proxy.ts` | Auth middleware — incorrect changes can break auth gating |
-| `drizzle/**` | Generated migrations — any new schema needs a coordinated migration |
-| `drizzle.config.ts` | Drizzle Kit configuration |
-| `.env.local` | Secrets — never commit this; pull via `vercel env pull` if missing |
-
-If you need a new field on `cards` (e.g. assignee, due date, label), coordinate with the backend — it requires a migration.
-
----
-
-## 8. What you CAN modify freely
-
-| Path | Notes |
-|---|---|
-| `src/app/page.tsx` | The marketing/landing root. Currently a placeholder. |
-| `src/app/app/page.tsx` | The Studio OS entry. Currently a placeholder JSON dump — replace with kanban. |
-| `src/app/app/**` | Add nested routes (`/app/boards/[id]`, etc.) |
-| `src/app/sign-in/**`, `src/app/sign-up/**` | Style or replace Clerk's hosted components |
-| `src/app/layout.tsx` | Root layout — keep `<ClerkProvider>`, but add fonts, theme provider, header, etc. |
-| `src/app/globals.css` | Your global styles |
-| `src/components/**` | Create freely — your component library |
-| `src/lib/**` (except `actions/`) | Frontend utilities, hooks, helpers |
-| `tailwind.config.ts`, `postcss.config.mjs` | Theme configuration |
-| `next.config.ts` | Next.js config (for image domains, etc.) |
-| `package.json` | Add deps freely |
-
----
-
-## 9. Local development setup
-
-```bash
-# Clone
-git clone https://github.com/thewolfeai/Test-Elysium-labs-Site.git
-cd Test-Elysium-labs-Site
-
-# Install
-pnpm install
-
-# Pull env vars (requires Vercel CLI auth + project membership)
-vercel link --yes --project test-elysium-labs-site --scope drake-wolfes-projects
-vercel env pull .env.local
-
-# Dev server
-pnpm dev
-# → http://localhost:3000
+```
+users (uuid id, clerk_id text uniq, email, name, avatar_url, …)
+boards (uuid id, org_id text, name, created_by FK→users, archived_at, …)
+board_members (board_id+user_id PK, role: 'admin'|'member'|'observer')
+columns (uuid id, board_id FK, name, position float8)
+cards (uuid id, board_id FK, column_id FK, position float8, title, description,
+       assignee_id FK→users nullable, due_at, labels text[], created_by, archived_at, …)
+card_comments (uuid id, card_id FK, author_id FK, body, …)        -- v2 surface
+card_attachments (uuid id, card_id FK, blob_url, filename, mime,  -- v2 surface
+                  size_bytes, uploaded_by FK, …)
+activity_log (uuid id, org_id, board_id, card_id, actor_id FK,
+              verb, payload, created_at)                          -- append-only
 ```
 
-If you don't have Vercel CLI access, the project owner can share `.env.local` securely (1Password, Doppler, etc.). Required env vars:
-- `DATABASE_URL` — Neon pooled connection
-- `DATABASE_URL_UNPOOLED` — Neon direct connection (for migrations only)
-- `CLERK_SECRET_KEY`
-- `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`
-- `NEXT_PUBLIC_CLERK_SIGN_IN_URL=/sign-in`
-- `NEXT_PUBLIC_CLERK_SIGN_UP_URL=/sign-up`
-- `NEXT_PUBLIC_CLERK_AFTER_SIGN_IN_URL=/app`
-- `NEXT_PUBLIC_CLERK_AFTER_SIGN_UP_URL=/app`
+**Position model:** fractional indexing. To insert between cards at positions `A` and `B`, send `(A + B) / 2`. To append, omit and the server picks `max + 1024`. `double precision` gives ~15 digits of headroom; in practice, rebalance after ~30 reorderings between adjacent positions.
+
+**Labels:** Postgres `text[]`. Send as `string[]`. Max 20 labels per card, 40 chars per label.
 
 ---
 
-## 10. Design intent (read the executive summary)
+## 5. Server actions surface (v1)
 
-The full thesis lives in [`EXECUTIVE_SUMMARY.md`](./EXECUTIVE_SUMMARY.md). Critical points for you:
+### Boards (`@/lib/actions/boards`)
 
-- **Visual fidelity is load-bearing.** Visitors price the studio's competence based on what they see in 8 seconds. Production-grade animations, real WebGL where it earns its weight, no generic AI aesthetic.
-- **Dark mode is the default.** Light mode optional, brand-tuned (not just inverted).
-- **Performance budget:** LCP < 1.5s on cable, INP < 200ms, CLS < 0.05.
-- **Accessibility:** WCAG 2.2 AA minimum. Keyboard-first kanban (dnd-kit handles this if you use its keyboard sensors). `prefers-reduced-motion` respected.
-- **Variable fonts only.** One serif display + one geometric sans + one mono.
-- **Studio OS aesthetic:** think Linear / Notion / Height — fast, dense, opinionated, no fluff. Marketing site can be more expressive; the internal tool should feel like a daily-driver.
+| Action | Input | Returns |
+|---|---|---|
+| `listBoards()` | — | `Board[]` (current user's boards in current org, newest first) |
+| `getBoard({ board_id })` | `{ board_id: uuid }` | `{ board, columns, cards, role }` |
+| `createBoard({ name })` | `{ name: 1..120 chars }` | `Board` (creator becomes `admin`, default 3 columns inserted) |
+| `renameBoard({ board_id, name })` | | `Board` (admin only) |
+| `archiveBoard({ board_id })` | | `Board` (admin only; soft delete via `archived_at`) |
+
+### Cards (`@/lib/actions/cards`)
+
+| Action | Input | Returns |
+|---|---|---|
+| `createCard({ board_id, column_id, title, description? })` | title 1..280 | `Card` (appended to column) |
+| `moveCard({ card_id, column_id, position })` | position must be finite ≥ 0 | `Card` (cross-board moves rejected) |
+| `updateCard({ card_id, title?, description?, assignee_id?, due_at?, labels? })` | partial patch | `Card` |
+| `deleteCard({ card_id })` | | `{ id }` |
+
+All mutations require `admin` or `member` role on the target board. Observers receive `{ ok: false, code: 'forbidden' }`.
+
+### Validation (full schema in [`src/lib/validation.ts`](./src/lib/validation.ts))
+
+- All UUIDs validated.
+- Strings trimmed and length-bounded.
+- Numbers must be finite and non-negative (no `NaN`, `Infinity`).
+- `due_at` accepts ISO 8601 strings; server converts to `Date`.
 
 ---
 
-## 11. Out of scope for this MVP (don't build yet)
+## 6. Auth flow
 
-These were considered and explicitly deferred:
+```
+User → /app/* → proxy.ts (Clerk middleware)
+                ↓ unauthenticated
+                /sign-in
+                ↓ authenticated, no active org
+                /app/select-org  ← frontend builds this
+                ↓ authenticated + active org
+                /app  (Studio OS)
+```
 
-- Marketing data tables (ventures, articles, investor inquiries) — Payload CMS will own this in v0.5+
-- Real-time multi-user collab on the kanban — Liveblocks, deferred until single-user MVP ships
-- Card comments, labels, due dates, assignees, attachments
-- Activity log
-- File uploads (Vercel Blob)
-- Email (Resend)
-- Custom column types (hardcoded `todo` / `doing` / `done` only for now)
+Inside any server component or client action handler:
 
-If a design calls for any of these, flag it — they're not blocked, just sequenced after MVP ships.
+```ts
+import { auth } from '@clerk/nextjs/server';
+const { userId, orgId, orgRole } = await auth();
+```
+
+The server action layer also enforces this — there's no path to data without both `userId` and `orgId`.
 
 ---
 
-## 12. Questions / contact
+## 7. v1 DoD checklist (spec §10)
 
-Backend questions, schema changes, env var issues → ping Drake (project lead).
-For server-action behavior questions, the source of truth is the code in `src/lib/actions/*.ts` — those files are short and readable; check them directly when in doubt.
+The frontend is "done for v1" when:
 
-That's the whole contract. Build something beautiful.
+- [ ] Authenticated team members can create boards, columns, cards.
+- [ ] Two users on the same board see each other's changes within 500ms (Liveblocks).
+- [ ] Drag-drop works with mouse, touch, and keyboard (`dnd-kit`).
+- [ ] Page reload preserves exact board state.
+- [ ] Activity log records every state change. *(Backend: ✅. Frontend should expose it on each board.)*
+- [ ] Read-only "share board" view for observers.
+- [ ] E2E Playwright tests cover: board creation, card lifecycle, multi-user drag-drop, reconnect.
+
+The backend already inserts to `activity_log` on every mutation. Surface a side-panel or drawer that streams it.
+
+---
+
+## 8. Tech assumptions for the frontend
+
+- **Next.js 16 App Router** + React 19. Server Components by default, `'use client'` only where interactivity demands.
+- **Tailwind v4** + **shadcn/ui** for primitives.
+- **Motion** + **GSAP** for sequences (used surgically).
+- **dnd-kit** for kanban drag-drop. Required for keyboard accessibility.
+- **Liveblocks** for real-time. Wire one room per `board_id`. (Phase 7 of build sequence — not blocking initial UI build, but the data shape should anticipate it.)
+- **Vercel Blob** for attachments. Card-attachments table exists; upload flow lands in Phase 7.
+
+---
+
+## 9. What the frontend should NOT assume
+
+- **Don't store auth state in any non-Clerk store.** Read from `auth()`/`useUser()`/`useOrganization()` directly.
+- **Don't mirror the database into a client store as a source of truth.** Server Components fetch + Liveblocks for real-time deltas. Client cache is read-through, not authoritative.
+- **Don't catch action errors with try/catch and discard them.** Always pattern-match on `result.ok`. If `code === 'internal'`, log to PostHog/Sentry — that's a real bug.
+- **Don't compute card positions client-side without bounds.** Use the spec'd fractional indexing. If precision drops below ~10 digits between neighbors, ask the server for a rebalance (TODO: rebalance endpoint).
+
+---
+
+## 10. Where to start
+
+1. `/app` route: render `<BoardsList />` from `listBoards()` result. Empty state if `data.length === 0`.
+2. `/app/boards/[id]` route: server component calls `getBoard({ board_id })`. Pass to `<KanbanBoard />` client component.
+3. Build the kanban with `dnd-kit`. Drag-end calls `moveCard({ card_id, column_id, position })`.
+4. Quick-add: cmd-K palette opens a card-create modal that calls `createCard()`.
+5. Wire Liveblocks last — it's a layer on top of the working CRUD UI, not the foundation.
+
+---
+
+## 11. Pending backend follow-ups (TODO)
+
+- Clerk webhook → `users` table sync (currently lazy-on-first-action).
+- Position rebalance endpoint when float precision degrades.
+- `inviteMember`, `updateMemberRole`, `removeMember` actions for `board_members`.
+- Comments + attachments server actions (schemas already in DB).
+- Payload CMS integration for marketing site content.
+- Vercel BotID / rate limiting on public-facing routes.
+- Vitest + Playwright harness.

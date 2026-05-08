@@ -1,18 +1,24 @@
-import { auth } from '@clerk/nextjs/server';
+import { redirect } from 'next/navigation';
 import { listBoards } from '@/lib/actions/boards';
 
-export default async function StudioOSPage() {
-  const { userId } = await auth();
-  const userBoards = await listBoards();
-  return (
-    <main style={{ padding: '2rem', fontFamily: 'system-ui' }}>
-      <h1>Studio OS</h1>
-      <p>Signed in as: {userId}</p>
-      <p>Boards: {userBoards.length}</p>
-      <pre style={{ fontSize: '0.75rem', background: '#f4f4f4', padding: '1rem', overflow: 'auto' }}>
-        {JSON.stringify(userBoards, null, 2)}
+// /app routes to the user's first board. If no board exists, surface a
+// friendly empty state instead of leaving them on a JSON dump.
+export default async function StudioRoot() {
+  const r = await listBoards();
+  if (!r.ok) {
+    return (
+      <pre style={{ padding: '2rem', color: '#f4f4f6', background: '#0a0c0f', minHeight: '100vh' }}>
+        Error loading boards · [{r.code}] {r.message}
       </pre>
-      <p style={{ marginTop: '2rem' }}>Frontend kanban UI pending injection.</p>
-    </main>
-  );
+    );
+  }
+  if (r.data.length === 0) {
+    return (
+      <main style={{ padding: '4rem 2rem', color: '#f4f4f6', background: '#0a0c0f', minHeight: '100vh', textAlign: 'center', fontFamily: 'var(--font-sans)' }}>
+        <h1 style={{ fontFamily: 'var(--font-serif)', fontSize: 36, fontWeight: 300 }}>No boards yet.</h1>
+        <p style={{ color: '#9aa1ac' }}>Run <code>pnpm db:seed</code> to populate the demo studio.</p>
+      </main>
+    );
+  }
+  redirect(`/app/boards/${r.data[0].id}`);
 }

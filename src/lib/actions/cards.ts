@@ -1,117 +1,254 @@
 'use server';
 
-import { and, eq, max, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { revalidatePath } from 'next/cache';
-import { auth } from '@clerk/nextjs/server';
 import { db } from '@/db';
-import { boards, cards } from '@/db/schema';
-import type { Card } from '@/db/schema';
+import {
+  activity_log,
+  board_members,
+  boards,
+  cards,
+  columns,
+} from '@/db/schema';
+import type { BoardRole, Card } from '@/db/schema';
+import { requireOrgContext } from '@/lib/auth';
+import { Forbidden, NotFound, runAction } from '@/lib/errors';
+import { ok, type Result } from '@/lib/result';
+import { cardSchemas } from '@/lib/validation';
 
-/**
- * Verifies the card's board is owned by the current user and returns the card.
- * Throws if unauthorized or the card/board is not found.
- */
-async function requireCardOwnership(cardId: string): Promise<Card> {
-  const { userId } = await auth();
-  if (!userId) throw new Error('Unauthorized');
+// Card mutations require at least 'member' role on the board. Observers are read-only.
+const WRITE_ROLES: BoardRole[] = ['admin', 'member'];
 
-  const rows = await db
-    .select({ card: cards, owner_clerk_id: boards.owner_clerk_id })
-    .from(cards)
-    .innerJoin(boards, eq(cards.board_id, boards.id))
-    .where(eq(cards.id, cardId));
+export async function createCard(input: unknown): Promise<Result<Card>> {
+  return runAction('cards.create', input, async () => {
+    const parsed = cardSchemas.create.parse(input);
+    const ctx = await requireOrgContext();
 
-  const row = rows[0];
-  if (!row) throw new Error('Card not found');
-  if (row.owner_clerk_id !== userId) throw new Error('Unauthorized');
+    const created = await db.transaction(async (tx) => {
+      // Board access + role + column-belongs-to-board, all in one query.
+      // SELECT FOR UPDATE on the column row serializes position computation
+      // against concurrent createCard calls on the same column.
+      const access = await tx
+        .select({ role: board_members.role, column_board: columns.board_id })
+        .from(boards)
+        .innerJoin(
+          board_members,
+          and(
+            eq(board_members.board_id, boards.id),
+            eq(board_members.user_id, ctx.user.id),
+          ),
+        )
+        .innerJoin(columns, eq(columns.id, parsed.column_id))
+        .where(and(eq(boards.id, parsed.board_id), eq(boards.org_id, ctx.orgId)))
+        .for('update', { of: columns })
+        .limit(1);
 
-  return row.card;
+      const a = access[0];
+      if (!a) throw NotFound('Board not found');
+      if (a.column_board !== parsed.board_id) throw NotFound('Column not on board');
+      if (!WRITE_ROLES.includes(a.role as BoardRole)) {
+        throw Forbidden('Read-only role');
+      }
+
+      // Append at end of column: max(position)+1024 or 1024 if empty.
+      // Computed inside the INSERT statement — no read-then-write race.
+      const inserted = await tx
+        .insert(cards)
+        .values({
+          board_id: parsed.board_id,
+          column_id: parsed.column_id,
+          title: parsed.title,
+          description: parsed.description,
+          created_by: ctx.user.id,
+          position: sql`COALESCE((SELECT MAX(${cards.position}) FROM ${cards} WHERE ${cards.column_id} = ${parsed.column_id}), 0) + 1024`,
+        })
+        .returning();
+
+      const card = inserted[0];
+
+      await tx.insert(activity_log).values({
+        org_id: ctx.orgId,
+        board_id: parsed.board_id,
+        card_id: card.id,
+        actor_id: ctx.user.id,
+        verb: 'card.created',
+        payload: JSON.stringify({ title: parsed.title, column_id: parsed.column_id }),
+      });
+
+      return card;
+    });
+
+    revalidatePath(`/app/boards/${parsed.board_id}`);
+    return ok(created);
+  });
 }
 
-export async function createCard(input: {
-  board_id: string;
-  column: 'todo' | 'doing' | 'done';
-  title: string;
-}): Promise<Card> {
-  const { userId } = await auth();
-  if (!userId) throw new Error('Unauthorized');
+export async function moveCard(input: unknown): Promise<Result<Card>> {
+  return runAction('cards.move', input, async () => {
+    const parsed = cardSchemas.move.parse(input);
+    const ctx = await requireOrgContext();
 
-  // Verify board ownership
-  const boardRows = await db
-    .select()
-    .from(boards)
-    .where(eq(boards.id, input.board_id));
-  const board = boardRows[0];
-  if (!board || board.owner_clerk_id !== userId) throw new Error('Unauthorized');
+    const updated = await db.transaction(async (tx) => {
+      const access = await tx
+        .select({
+          role: board_members.role,
+          card_board: cards.board_id,
+          target_board: columns.board_id,
+        })
+        .from(cards)
+        .innerJoin(
+          board_members,
+          and(
+            eq(board_members.board_id, cards.board_id),
+            eq(board_members.user_id, ctx.user.id),
+          ),
+        )
+        .innerJoin(boards, eq(boards.id, cards.board_id))
+        .innerJoin(columns, eq(columns.id, parsed.column_id))
+        .where(and(eq(cards.id, parsed.card_id), eq(boards.org_id, ctx.orgId)))
+        .limit(1);
 
-  // Compute position: max position in target column + 1024, or 1024 if empty
-  const maxResult = await db
-    .select({ maxPos: max(cards.position) })
-    .from(cards)
-    .where(and(eq(cards.board_id, input.board_id), eq(cards.column, input.column)));
+      const a = access[0];
+      if (!a) throw NotFound('Card not found');
+      if (a.target_board !== a.card_board) {
+        throw Forbidden('Cross-board moves not allowed');
+      }
+      if (!WRITE_ROLES.includes(a.role as BoardRole)) {
+        throw Forbidden('Read-only role');
+      }
 
-  const maxPos = maxResult[0]?.maxPos ?? null;
-  const position = maxPos !== null ? maxPos + 1024 : 1024;
+      const [u] = await tx
+        .update(cards)
+        .set({
+          column_id: parsed.column_id,
+          position: parsed.position,
+          updated_at: sql`now()`,
+        })
+        .where(eq(cards.id, parsed.card_id))
+        .returning();
 
-  const inserted = await db
-    .insert(cards)
-    .values({
-      board_id: input.board_id,
-      column: input.column,
-      position,
-      title: input.title,
-    })
-    .returning();
+      await tx.insert(activity_log).values({
+        org_id: ctx.orgId,
+        board_id: u.board_id,
+        card_id: u.id,
+        actor_id: ctx.user.id,
+        verb: 'card.moved',
+        payload: JSON.stringify({
+          column_id: parsed.column_id,
+          position: parsed.position,
+        }),
+      });
 
-  revalidatePath('/app');
-  return inserted[0];
+      return u;
+    });
+
+    revalidatePath(`/app/boards/${updated.board_id}`);
+    return ok(updated);
+  });
 }
 
-export async function moveCard(input: {
-  card_id: string;
-  column: 'todo' | 'doing' | 'done';
-  position: number;
-}): Promise<Card> {
-  await requireCardOwnership(input.card_id);
+export async function updateCard(input: unknown): Promise<Result<Card>> {
+  return runAction('cards.update', input, async () => {
+    const parsed = cardSchemas.update.parse(input);
+    const ctx = await requireOrgContext();
 
-  const updated = await db
-    .update(cards)
-    .set({
-      column: input.column,
-      position: input.position,
-      updated_at: sql`now()`,
-    })
-    .where(eq(cards.id, input.card_id))
-    .returning();
+    const updated = await db.transaction(async (tx) => {
+      const access = await tx
+        .select({ role: board_members.role, board_id: cards.board_id })
+        .from(cards)
+        .innerJoin(boards, eq(boards.id, cards.board_id))
+        .innerJoin(
+          board_members,
+          and(
+            eq(board_members.board_id, cards.board_id),
+            eq(board_members.user_id, ctx.user.id),
+          ),
+        )
+        .where(and(eq(cards.id, parsed.card_id), eq(boards.org_id, ctx.orgId)))
+        .limit(1);
 
-  revalidatePath('/app');
-  return updated[0];
+      const a = access[0];
+      if (!a) throw NotFound('Card not found');
+      if (!WRITE_ROLES.includes(a.role as BoardRole)) {
+        throw Forbidden('Read-only role');
+      }
+
+      const patch: Partial<{
+        title: string;
+        description: string | null;
+        assignee_id: string | null;
+        due_at: Date | null;
+        labels: string[];
+      }> = {};
+      if (parsed.title !== undefined) patch.title = parsed.title;
+      if (parsed.description !== undefined) patch.description = parsed.description;
+      if (parsed.assignee_id !== undefined) patch.assignee_id = parsed.assignee_id;
+      if (parsed.due_at !== undefined) patch.due_at = parsed.due_at as Date | null;
+      if (parsed.labels !== undefined) patch.labels = parsed.labels;
+
+      const [u] = await tx
+        .update(cards)
+        .set({ ...patch, updated_at: sql`now()` })
+        .where(eq(cards.id, parsed.card_id))
+        .returning();
+
+      await tx.insert(activity_log).values({
+        org_id: ctx.orgId,
+        board_id: u.board_id,
+        card_id: u.id,
+        actor_id: ctx.user.id,
+        verb: 'card.updated',
+        payload: JSON.stringify(patch),
+      });
+
+      return u;
+    });
+
+    revalidatePath(`/app/boards/${updated.board_id}`);
+    return ok(updated);
+  });
 }
 
-export async function updateCardTitle(input: {
-  card_id: string;
-  title: string;
-}): Promise<Card> {
-  await requireCardOwnership(input.card_id);
+export async function deleteCard(input: unknown): Promise<Result<{ id: string }>> {
+  return runAction('cards.delete', input, async () => {
+    const { card_id } = cardSchemas.remove.parse(input);
+    const ctx = await requireOrgContext();
 
-  const updated = await db
-    .update(cards)
-    .set({
-      title: input.title,
-      updated_at: sql`now()`,
-    })
-    .where(eq(cards.id, input.card_id))
-    .returning();
+    const deleted = await db.transaction(async (tx) => {
+      const access = await tx
+        .select({ role: board_members.role, board_id: cards.board_id })
+        .from(cards)
+        .innerJoin(boards, eq(boards.id, cards.board_id))
+        .innerJoin(
+          board_members,
+          and(
+            eq(board_members.board_id, cards.board_id),
+            eq(board_members.user_id, ctx.user.id),
+          ),
+        )
+        .where(and(eq(cards.id, card_id), eq(boards.org_id, ctx.orgId)))
+        .limit(1);
 
-  revalidatePath('/app');
-  return updated[0];
-}
+      const a = access[0];
+      if (!a) throw NotFound('Card not found');
+      if (!WRITE_ROLES.includes(a.role as BoardRole)) {
+        throw Forbidden('Read-only role');
+      }
 
-export async function deleteCard(card_id: string): Promise<{ deleted: true }> {
-  await requireCardOwnership(card_id);
+      await tx.delete(cards).where(eq(cards.id, card_id));
 
-  await db.delete(cards).where(eq(cards.id, card_id));
+      await tx.insert(activity_log).values({
+        org_id: ctx.orgId,
+        board_id: a.board_id,
+        card_id,
+        actor_id: ctx.user.id,
+        verb: 'card.deleted',
+      });
 
-  revalidatePath('/app');
-  return { deleted: true };
+      return { id: card_id, board_id: a.board_id };
+    });
+
+    revalidatePath(`/app/boards/${deleted.board_id}`);
+    return ok({ id: deleted.id });
+  });
 }
